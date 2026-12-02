@@ -2252,19 +2252,19 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
                                         proposal_accepted=group["accepted"],
                                     ),
                                 )
-                        # no await between completed-state updates and serialization.
-                        self._sync_adapter_state_to_state(state)
-                        state.save(
-                            self.run_dir, use_cloudpickle=self.use_cloudpickle, write_agent_state=self.write_agent_state
-                        )
-                        notify_callbacks(
-                            self.callbacks,
-                            "on_state_saved",
-                            StateSavedEvent(
-                                iteration=state.i + 1,
-                                run_dir=self.run_dir,
-                            ),
-                        )
+                                # no await between completed-state updates and serialization.
+                                self._sync_adapter_state_to_state(state)
+                                state.save(
+                                    self.run_dir, use_cloudpickle=self.use_cloudpickle, write_agent_state=self.write_agent_state
+                                )
+                                notify_callbacks(
+                                    self.callbacks,
+                                    "on_state_saved",
+                                    StateSavedEvent(
+                                        iteration=group["traces"][0]["i"] + 1,
+                                        run_dir=self.run_dir,
+                                    ),
+                                )
                     if self.display_progress_bar and progress_bar is not None:
                         progress_bar.update(state.total_num_evals - progress_bar.n)
             finally:

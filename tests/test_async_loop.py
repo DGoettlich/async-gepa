@@ -127,3 +127,55 @@ def test_empty_sampling_iteration_does_not_stop_optimization(tmp_path):
     )
     assert len(result.candidates) == 2
     assert result.total_metric_calls == 8
+
+
+@pytest.mark.parametrize("selection", [AllImprovements(), BestImprovement()])
+@pytest.mark.parametrize("proposal_limit", [1, 2, 8])
+def test_checkpoint_frequency_matches_sync_groups(monkeypatch, tmp_path, selection, proposal_limit):
+    saved = []
+    original_save = GEPAState.save
+
+    def record_save(state, run_dir, **kwargs):
+        saved.append(run_dir)
+        original_save(state, run_dir, **kwargs)
+
+    monkeypatch.setattr(GEPAState, "save", record_save)
+
+    class Events:
+        def __init__(self):
+            self.completed = []
+            self.checkpoints = []
+
+        def on_iteration_end(self, event):
+            self.completed.append(event["iteration"])
+
+        def on_state_saved(self, event):
+            self.checkpoints.append((event["iteration"], len(self.completed)))
+
+    for asynchronous in (False, True):
+        events = Events()
+        run_dir = str(tmp_path / ("async" if asynchronous else "sync"))
+        result = optimize(
+            seed_candidate={"system_prompt": "s"},
+            trainset=[{"split": "train"} for _ in range(8)],
+            valset=[{"split": "val"} for _ in range(4)],
+            adapter=AsyncAdapter() if asynchronous else ImprovingAdapter(),
+            reflection_lm=None,
+            sampling_strategy=PxNSampling(2, 2),
+            selection_strategy=selection,
+            stop_callbacks=lambda state: len(events.completed) >= 2,
+            callbacks=[events],
+            run_dir=run_dir,
+            **({"scheduler": ContinuousRollouts(max_in_flight_proposals=proposal_limit)} if asynchronous else {}),
+        )
+        # both engines save once per group and once at the end.
+        assert saved.count(run_dir) == len(events.completed) + 1
+        assert len(events.checkpoints) == len(events.completed)
+        if asynchronous:
+            # no save before group selection finishes, including when a group
+            # has more proposals than available execution slots.
+            assert events.checkpoints == list(zip(events.completed, range(1, len(events.completed) + 1)))
+        restored = GEPAState.load(run_dir)
+        assert restored.is_consistent()
+        assert restored.program_candidates == result.candidates
+        assert restored.total_num_evals == result.total_metric_calls
