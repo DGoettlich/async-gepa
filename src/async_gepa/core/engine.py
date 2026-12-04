@@ -2077,34 +2077,37 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
 
             async def execute(group, index, tasks):
                 trace = group["traces"][index]
-                before = state.total_num_evals
-                accepted = False
-                try:
-                    proposals = await proposer.propose(
-                        state, tasks=tasks, proposal_trace=trace, parent_evaluations=group["parents"]
+                proposals = await proposer.propose(
+                    state, tasks=tasks, proposal_trace=trace, parent_evaluations=group["parents"]
+                )
+                if individual_selection:
+                    return await self._run_reflective_batch(
+                        proposals, state, proposal_trace=trace, seen_candidates=group["seen"]
                     )
-                    if individual_selection:
-                        accepted = await self._run_reflective_batch(
-                            proposals, state, proposal_trace=trace, seen_candidates=group["seen"]
-                        )
-                    else:
-                        group["results"][index] = proposals
-                    return accepted
-                except Exception as exc:
-                    made_progress = state.total_num_evals > before
-                    notify_callbacks(
-                        self.callbacks,
-                        "on_error",
-                        ErrorEvent(
-                            iteration=trace["i"] + 1,
-                            exception=exc,
-                            will_continue=not self.raise_on_exception and made_progress,
-                        ),
-                    )
-                    if self.raise_on_exception or not made_progress:
-                        raise
-                    self.logger.log(f"Iteration {trace['i'] + 1}: {exc}")
-                    return False
+                group["results"][index] = proposals
+                return False
+
+            async def cancel_group(group):
+                # abandon only the failed iteration, as gepa does with continue.
+                ready_items = [item for item in ready if item[0] is not group]
+                ready.clear()
+                ready.extend(ready_items)
+                siblings = [task for task, (owner, _) in pending.items() if owner is group]
+                for task in siblings:
+                    pending.pop(task)
+                    task.cancel()
+                await asyncio.gather(*siblings, return_exceptions=True)
+
+            def end_iteration(group):
+                notify_callbacks(
+                    self.callbacks,
+                    "on_iteration_end",
+                    IterationEndEvent(
+                        iteration=group["traces"][0]["i"] + 1,
+                        state=state,
+                        proposal_accepted=group["accepted"],
+                    ),
+                )
 
             try:
                 while ready or pending or not admission_stopped:
@@ -2114,6 +2117,7 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
                             if admission_stopped:
                                 break
                             trace = None
+                            evals_before_iteration = state.total_num_evals
                             if (
                                 self.merge_proposer is not None
                                 and self.merge_proposer.use_merge
@@ -2124,7 +2128,10 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
                                 state.i += 1
                                 trace = {"i": state.i, "iteration_id": new_iteration_id()}
                                 state.full_program_trace.append(trace)
-                                group = {"traces": [trace], "remaining": 1, "accepted": False, "merge": True}
+                                group = {
+                                    "traces": [trace], "remaining": 1, "accepted": False, "merge": True,
+                                    "evals_before_iteration": evals_before_iteration,
+                                }
                                 notify_callbacks(
                                     self.callbacks,
                                     "on_iteration_start",
@@ -2143,7 +2150,7 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
                                 # no possible merge falls through to reflection in this
                                 # same iteration, as in gepa; it must not skip a minibatch.
                                 await merge_prepared.wait()
-                                if not job.done() or job.result() is not None:
+                                if not job.done() or job.exception() is not None or job.result() is not None:
                                     continue
                                 pending.pop(job)
                                 merge_pending = False
@@ -2198,6 +2205,7 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
                             group = {
                                 "traces": traces,
                                 "remaining": len(batches),
+                                "evals_before_iteration": evals_before_iteration,
                                 "results": [None] * len(batches),
                                 "seen": set(),
                                 "parents": {},
@@ -2233,25 +2241,41 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
                     done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                     # iterate admission order for simultaneous completions.
                     for job in [job for job in pending if job in done]:
+                        if job not in pending:
+                            continue  # a failed sibling already removed this task.
                         group, selection = pending.pop(job)
                         if group.get("merge"):
                             merge_pending = False
-                        group["accepted"] |= job.result()
+                        try:
+                            group["accepted"] |= job.result()
+                        except Exception as exc:
+                            iteration = group["traces"][0]["i"] + 1
+                            self.logger.log(f"Iteration {iteration}: Exception during optimization: {exc}")
+                            self.logger.log(traceback.format_exc())
+                            made_progress = state.total_num_evals > group["evals_before_iteration"]
+                            notify_callbacks(
+                                self.callbacks,
+                                "on_error",
+                                ErrorEvent(
+                                    iteration=iteration,
+                                    exception=exc,
+                                    will_continue=not self.raise_on_exception and made_progress,
+                                ),
+                            )
+                            await cancel_group(group)
+                            if self.raise_on_exception or not made_progress:
+                                end_iteration(group)
+                                raise
+                            # finish this iteration without selecting its partial results.
+                            group["remaining"] = 1
+                            selection = True
                         group["remaining"] -= 1
                         if group["remaining"] == 0:
                             if not individual_selection and not selection:
                                 group["remaining"] = 1
                                 ready.append((group, 0, None))
                             else:
-                                notify_callbacks(
-                                    self.callbacks,
-                                    "on_iteration_end",
-                                    IterationEndEvent(
-                                        iteration=group["traces"][0]["i"] + 1,
-                                        state=state,
-                                        proposal_accepted=group["accepted"],
-                                    ),
-                                )
+                                end_iteration(group)
                                 # no await between completed-state updates and serialization.
                                 self._sync_adapter_state_to_state(state)
                                 state.save(
