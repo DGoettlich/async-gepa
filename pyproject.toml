@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "async-gepa"
-version = "0.1.0a1"
+version = "0.1.0a2"
 description = "An experimental GEPA fork with continuous asynchronous rollouts."
 readme = "README.md"
 authors = [{ name = "Daniel Göttlich" }]
