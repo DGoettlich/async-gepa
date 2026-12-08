@@ -185,7 +185,9 @@ async def propose(
 
 **Concurrency:** each proposal awaits its own dependencies while other proposal work progresses. Reflection operations run in worker threads. Independent reflectors may overlap; otherwise a lock covers the reflection operation and successor-reflector update.
 
-A custom `reflect_many()` retains its batch boundary. The engine schedules its group together and receives results when that method returns. Otherwise, proposal execution can proceed through individual reflection calls.
+Each scheduled task processes one proposal. `AsyncGEPAEngine` rejects custom reflectors implementing `reflect_many()` during construction, before evaluation, because the engine cannot schedule proposals individually inside a custom batch call.
+
+Implement `reflect()` for custom asynchronous reflection, or use synchronous GEPA for coordinated batch reflection. See the [custom reflector guide](usage.md#use-a-custom-reflector) for concurrency settings.
 
 Constructor settings and the underlying reflection interfaces follow the upstream class.
 
@@ -269,4 +271,4 @@ independent = True
 
 The built-in stateless reflector permits overlap. The engine also recognizes the exact built-in `AllImprovements` strategy for individual selection; custom implementations can opt in explicitly.
 
-The attribute does not make synchronous methods native async methods, and it does not turn `reflect_many()` into a streaming interface.
+The attribute does not make synchronous methods native async methods.

@@ -146,17 +146,18 @@ See [GEPA's sampling and selection guide](https://gepa.dev/guides/parallel-propo
 
 The built-in stateless reflector supports overlapping calls automatically. You can continue supplying a reflection model through `reflection_lm`.
 
-For custom reflection behavior, use GEPA's existing `reflection_strategy` interface. Its concurrency behavior depends on the implementation:
+For custom reflection behavior, use GEPA's existing `reflection_strategy` interface and implement `reflect()` for one proposal at a time. Its concurrency behavior depends on the implementation:
 
 | Custom reflector | Execution |
 |---|---|
 | No `independent` flag, or `independent = False` | Reflection operations and successor updates execute sequentially. Other evaluations continue. |
 | `independent = True` | Reflection operations may overlap. The implementation must coordinate any shared state. |
-| Implements `reflect_many()` | The batch method is retained; its results become available when it returns. |
 
 A reflector that builds each request from the previous call's updated history should remain sequential. A reflector that safely supports overlapping requests can opt in with `independent = True`.
 
-The flag does not change `reflect_many()` into an interface that returns individual results early.
+AsyncGEPA schedules one proposal per task so it can enforce `max_in_flight_proposals` and let proposals advance independently. A custom `reflect_many()` controls a whole batch internally, preventing the engine from scheduling its proposals individually.
+
+AsyncGEPA therefore rejects custom reflectors implementing `reflect_many()` before evaluation starts. Implement `reflect()` instead: calls can still run concurrently with `independent=True`. Use synchronous GEPA if your reflector requires coordinated batch behavior.
 
 Reflection can use a hosted service or a local model; the scheduling behavior is the same.
 
