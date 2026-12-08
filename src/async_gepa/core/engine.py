@@ -1316,9 +1316,25 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
     """GEPA with independently scheduled, awaitable model evaluations."""
 
     def __init__(self, *args, scheduler, **kwargs):
+        from async_gepa.proposer.reflective_mutation.reflection_lm import StatelessReflectionLM
         from async_gepa.strategies.scheduling import RolloutQueue
 
         super().__init__(*args, **kwargs)
+        proposer = self.reflective_proposer
+        reflector = proposer._reflection_lm
+        custom_batch = (
+            proposer.adapter.propose_new_texts is None
+            and proposer.custom_candidate_proposer is None
+            and type(reflector) is not StatelessReflectionLM
+            and callable(getattr(reflector, "reflect_many", None))
+        )
+        if custom_batch:
+            raise TypeError(
+                "AsyncGEPA requires custom reflectors to implement reflect() only. "
+                "Remove reflect_many(), or use scheduler=None for synchronous GEPA. "
+                "Set independent=True for concurrent reflection calls, "
+                "or independent=False to serialize them."
+            )
         self.scheduler = scheduler
         self.rollouts = RolloutQueue(
             cast(AsyncGEPAAdapter, self.adapter),
@@ -2054,8 +2070,6 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
 
             from collections import deque
 
-            from async_gepa.proposer.reflective_mutation.reflection_lm import StatelessReflectionLM
-
             individual_selection = (
                 type(self.selection_strategy) is AllImprovements
                 or getattr(self.selection_strategy, "independent", False)
@@ -2179,14 +2193,7 @@ class AsyncGEPAEngine(GEPAEngine[DataId, DataInst, Trajectory, RolloutOutput]):
                                     break
                                 continue
                             group_id = trace["iteration_id"] if trace is not None else new_iteration_id()
-                            reflector = proposer._reflection_lm
-                            custom_batch = (
-                                proposer.adapter.propose_new_texts is None
-                                and proposer.custom_candidate_proposer is None
-                                and type(reflector) is not StatelessReflectionLM
-                                and callable(getattr(reflector, "reflect_many", None))
-                            )
-                            batches = [tasks] if custom_batch else [[task] for task in tasks]
+                            batches = [[task] for task in tasks]
                             traces = [
                                 {
                                     "i": state.i,
